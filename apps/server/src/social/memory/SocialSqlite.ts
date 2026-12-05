@@ -1,20 +1,21 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as NodeFs from "node:fs";
-import * as NodePath from "node:path";
+import * as Path from "effect/Path";
 import { DatabaseSync } from "node:sqlite";
 
 export interface SocialSqliteShape {
   readonly db: DatabaseSync;
   readonly dbPath: string;
+  readonly hasFts5: boolean;
 }
 
 export class SocialSqlite extends Context.Service<SocialSqlite, SocialSqliteShape>()(
   "t3/social/memory/SocialSqlite",
 ) {}
 
-const SCHEMA_SQL = `
+const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS social_sessions (
   session_key TEXT PRIMARY KEY,
   platform TEXT NOT NULL,
@@ -76,12 +77,6 @@ CREATE TABLE IF NOT EXISTS social_episodes (
   occurred_at INTEGER NOT NULL
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS social_episodes_fts USING fts5(
-  episode_id UNINDEXED,
-  summary_text,
-  tokenize = 'trigram'
-);
-
 CREATE TABLE IF NOT EXISTS social_emojis (
   emoji_id TEXT PRIMARY KEY,
   file_hash TEXT NOT NULL UNIQUE,
@@ -92,28 +87,47 @@ CREATE TABLE IF NOT EXISTS social_emojis (
 );
 `;
 
+const FTS5_SCHEMA_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS social_episodes_fts USING fts5(
+  episode_id UNINDEXED,
+  summary_text,
+  tokenize = 'trigram'
+);
+`;
+
 export function openSocialSqlite(dbPath: string): SocialSqliteShape {
-  if (dbPath !== ":memory:") {
-    NodeFs.mkdirSync(NodePath.dirname(dbPath), { recursive: true });
-  }
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA busy_timeout = 5000;");
   if (dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec(SCHEMA_SQL);
-  return { db, dbPath };
+  db.exec(CORE_SCHEMA_SQL);
+  let hasFts5 = false;
+  try {
+    db.exec(FTS5_SCHEMA_SQL);
+    hasFts5 = true;
+  } catch {
+    hasFts5 = false;
+  }
+  return { db, dbPath, hasFts5 };
 }
 
 export const layerSocialSqlite = (dbPath: string) =>
-  Layer.scoped(
+  Layer.effect(
     SocialSqlite,
-    Effect.acquireRelease(
-      Effect.sync(() => openSocialSqlite(dbPath)),
-      (handle) =>
-        Effect.sync(() => {
-          handle.db.close();
-        }),
-    ),
+    Effect.gen(function* () {
+      if (dbPath !== ":memory:") {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true }).pipe(Effect.ignore);
+      }
+      return yield* Effect.acquireRelease(
+        Effect.sync(() => openSocialSqlite(dbPath)),
+        (handle) =>
+          Effect.sync(() => {
+            handle.db.close();
+          }),
+      );
+    }),
   );

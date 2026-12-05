@@ -1,16 +1,20 @@
+import * as DateTime from "effect/DateTime";
 import type { BufferedMessageRow } from "../heartflow/SocialBufferStore.ts";
 
 export type OpenAiContentPart =
   | { readonly type: "text"; readonly text: string }
-  | { readonly type: "image_url"; readonly image_url: { readonly url: string; readonly detail?: "low" | "high" } };
+  | {
+      readonly type: "image_url";
+      readonly image_url: { readonly url: string; readonly detail?: "low" | "high" };
+    };
 
 export const RETRO_RECENT_IMAGE_COUNT = 3;
 
 function formatClockTime(timestampMs: number): string {
-  const date = new Date(timestampMs);
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  const ss = String(date.getSeconds()).padStart(2, "0");
+  const parts = DateTime.toPartsUtc(DateTime.makeUnsafe(timestampMs));
+  const hh = String(parts.hour).padStart(2, "0");
+  const mm = String(parts.minute).padStart(2, "0");
+  const ss = String(parts.second).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
 }
 
@@ -32,10 +36,6 @@ export function formatRetroHistoryLine(
   return `[${clock}] ${speaker}说：${prefix}${msg.contentText}`;
 }
 
-/**
- * Interleaves text and image_url parts matching the training layout of `mai_replier_9b_v3`:
- * recent 3 images use high detail (640px tier), older images downgrade to low detail (128px tier).
- */
 export function buildRetroInterleavedUserContent(input: {
   readonly userPromptTemplate: string;
   readonly dialoguePlaceholder: string;
@@ -49,7 +49,6 @@ export function buildRetroInterleavedUserContent(input: {
     replyLookup.set(row.platformMsgId, row);
   }
 
-  // Collect candidate visual attachments in chronological order.
   const imageSlots: Array<{ readonly msgIndex: number; readonly url: string }> = [];
   for (let i = 0; i < input.history.length; i++) {
     const row = input.history[i]!;

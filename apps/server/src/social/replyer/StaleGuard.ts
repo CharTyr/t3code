@@ -16,13 +16,9 @@ export type StaleCheckOutcome =
   | { readonly action: "send_with_quote"; readonly quoteMessageId: string | null }
   | { readonly action: "drop_stale"; readonly reason: string };
 
-/**
- * Prevents long-running Planner turns from awkwardly interrupting a group chat
- * that has already moved on to an unrelated topic.
- */
 export const evaluateStaleGuard = Effect.fn("StaleGuard.evaluate")(function* (
   input: StaleCheckInput,
-): Effect.Effect<StaleCheckOutcome, never, SocialBufferStore | DecisionGateService> {
+) {
   const buffer = yield* SocialBufferStore;
   const newExternalCount = yield* buffer.countExternalMessagesSince(
     input.sessionKey,
@@ -30,17 +26,16 @@ export const evaluateStaleGuard = Effect.fn("StaleGuard.evaluate")(function* (
   );
 
   if (newExternalCount === 0) {
-    return { action: "send_direct", quoteMessageId: null };
+    return { action: "send_direct", quoteMessageId: null } satisfies StaleCheckOutcome;
   }
 
   if (newExternalCount <= 12 || input.triggerTrustTier === "owner") {
     return {
       action: "send_with_quote",
       quoteMessageId: input.targetPlatformMessageId,
-    };
+    } satisfies StaleCheckOutcome;
   }
 
-  // Topic may have drifted significantly; ask System-1 Decision model before interrupting.
   const recent = yield* buffer.getRecentMessages(input.sessionKey, 6);
   const stateText = [
     `[原提问话题] ${input.originalTopicSummary}`,
@@ -52,17 +47,17 @@ export const evaluateStaleGuard = Effect.fn("StaleGuard.evaluate")(function* (
   const gate = yield* DecisionGateService;
   const stillRelevantProb = yield* gate
     .evaluateTopicStillRelevant(stateText)
-    .pipe(Effect.catch(() => Effect.succeed(0.5)));
+    .pipe(Effect.orElseSucceed(() => 0.5));
 
   if (stillRelevantProb < 0.35) {
     return {
       action: "drop_stale",
       reason: `Topic drifted after ${newExternalCount} messages (relevance=${stillRelevantProb.toFixed(2)})`,
-    };
+    } satisfies StaleCheckOutcome;
   }
 
   return {
     action: "send_with_quote",
     quoteMessageId: input.targetPlatformMessageId,
-  };
+  } satisfies StaleCheckOutcome;
 });

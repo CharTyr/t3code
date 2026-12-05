@@ -1,5 +1,7 @@
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import { PersonProfileService } from "../memory/PersonProfileService.ts";
 import { SocialMemoryService } from "../memory/SocialMemoryService.ts";
@@ -30,54 +32,47 @@ export interface WebSearchConfig {
   readonly apiKey?: string | undefined;
 }
 
-async function runLightweightWebSearch(
-  query: string,
-  config: WebSearchConfig,
-): Promise<ReadonlyArray<string>> {
-  if (!config.endpoint || query.trim().length < 2) return [];
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
-  try {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (config.apiKey) {
-      headers.authorization = `Bearer ${config.apiKey}`;
-    }
-    const response = await fetch(config.endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ query: query.slice(0, 120), max_results: 3 }),
-      signal: controller.signal,
-    });
-    if (!response.ok) return [];
-    const data = (await response.json()) as {
-      results?: ReadonlyArray<{ title?: string; content?: string; snippet?: string }>;
-    };
-    return (data.results ?? [])
-      .slice(0, 3)
-      .map((item) => {
-        const title = item.title?.trim() ?? "";
-        const body = (item.content ?? item.snippet ?? "").trim().slice(0, 180);
-        return title && body ? `${title}：${body}` : title || body;
-      })
-      .filter((line) => line.length > 0);
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Runs orthogonal memory and web-fact retrieval BEFORE calling Replyer,
- * formatting findings into MaiBot's `{extra_info_block}` so fine-tuned `mai_replier`
- * models never need tool-calling syntax.
- */
 export const makePrefetchService = (
   webSearchConfig: WebSearchConfig,
-): Effect.Effect<PrefetchServiceShape, never, SocialMemoryService | PersonProfileService> =>
+): Effect.Effect<
+  PrefetchServiceShape,
+  never,
+  SocialMemoryService | PersonProfileService | HttpClient.HttpClient
+> =>
   Effect.gen(function* () {
     const memory = yield* SocialMemoryService;
     const profiles = yield* PersonProfileService;
+    const httpClient = yield* HttpClient.HttpClient;
+
+    const runWebSearch = (query: string): Effect.Effect<ReadonlyArray<string>> => {
+      if (!webSearchConfig.endpoint || query.trim().length < 2) {
+        return Effect.succeed([]);
+      }
+      return Effect.gen(function* () {
+        let req = HttpClientRequest.post(webSearchConfig.endpoint!);
+        if (webSearchConfig.apiKey) {
+          req = HttpClientRequest.bearerToken(req, webSearchConfig.apiKey);
+        }
+        const prepared = yield* HttpClientRequest.bodyJson(req, {
+          query: query.slice(0, 120),
+          max_results: 3,
+        });
+        const response = yield* httpClient
+          .execute(prepared)
+          .pipe(Effect.timeout(Duration.millis(3500)));
+        const data = (yield* response.json) as {
+          results?: ReadonlyArray<{ title?: string; content?: string; snippet?: string }>;
+        };
+        return (data.results ?? [])
+          .slice(0, 3)
+          .map((item) => {
+            const title = item.title?.trim() ?? "";
+            const body = (item.content ?? item.snippet ?? "").trim().slice(0, 180);
+            return title && body ? `${title}：${body}` : title || body;
+          })
+          .filter((line) => line.length > 0);
+      }).pipe(Effect.orElseSucceed(() => []));
+    };
 
     return {
       prefetchForCasualChat: Effect.fn("PrefetchService.prefetchForCasualChat")(function* (input) {
@@ -92,9 +87,7 @@ export const makePrefetchService = (
                   limit: 3,
                 })
               : Effect.succeed([]),
-            input.needWebFact
-              ? Effect.promise(() => runLightweightWebSearch(input.queryText, webSearchConfig))
-              : Effect.succeed([]),
+            input.needWebFact ? runWebSearch(input.queryText) : Effect.succeed([]),
           ],
           { concurrency: "unbounded" },
         );

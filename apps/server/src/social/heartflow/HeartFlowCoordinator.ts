@@ -1,7 +1,11 @@
 import type { SocialInboundMessage, SocialTrustTier } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
 import { DecisionGateService } from "../decision/DecisionGateService.ts";
 import type { ImOutboundTransport } from "../im/OneBotNapCatDriver.ts";
 import { dispatchBubblePlan } from "../im/OutboundBubbleDispatcher.ts";
@@ -98,6 +102,7 @@ export const makeHeartFlowCoordinator = (options: {
 }): Effect.Effect<
   HeartFlowCoordinatorShape,
   never,
+  | Scope.Scope
   | SocialBufferStore
   | PersonProfileService
   | SocialMemoryService
@@ -114,8 +119,7 @@ export const makeHeartFlowCoordinator = (options: {
     const prefetch = yield* PrefetchService;
     const replyer = yield* ReplyerClient;
     const replyBridge = yield* SocialReplyBridge;
-
-    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const debounceFibers = yield* FiberMap.make<string>();
 
     const processSessionBatch = Effect.fn("HeartFlowCoordinator.processSessionBatch")(
       function* (sessionKey: string) {
@@ -123,7 +127,7 @@ export const makeHeartFlowCoordinator = (options: {
         if (pending.length === 0) return;
 
         const sessionMeta = yield* buffer.getSessionMeta(sessionKey);
-        const nowMs = Date.now();
+        const nowMs = yield* Clock.currentTimeMillis;
         const plannerRunning = yield* options.plannerDispatch.isPlannerRunning(sessionKey);
         const silenceSeconds =
           sessionMeta?.lastBotSpokeAt != null
@@ -173,18 +177,18 @@ export const makeHeartFlowCoordinator = (options: {
           senderRapport: targetPerson?.rapportScore ?? 0,
         });
 
-        const depth = security.blockedInjection
-          ? "casual_chat"
-          : gate.executionDepth.choice;
+        const depth = security.blockedInjection ? "casual_chat" : gate.executionDepth.choice;
 
-        if (depth === "none" || (!willingness.shouldSpeak(gate.worthSpeaking.noul) && !security.blockedInjection)) {
+        if (
+          depth === "none" ||
+          (!willingness.shouldSpeak(gate.worthSpeaking.noul) && !security.blockedInjection)
+        ) {
           yield* buffer.markMessagesProcessed(pendingIds, "gated_out");
           return;
         }
 
         yield* buffer.markMessagesProcessed(pendingIds, "handled");
 
-        // Lane 0: Zero-generation-token sticker fast path
         if (depth === "sticker_only") {
           const emoji = yield* memory.pickEmojiByTags([gate.socialStance.choice, "日常"]);
           if (emoji) {
@@ -199,13 +203,12 @@ export const makeHeartFlowCoordinator = (options: {
                   typingDelayMs: 350,
                 },
               ],
-            }).pipe(Effect.catch(() => Effect.void));
+            }).pipe(Effect.ignore);
             yield* buffer.recordBotSpoke(sessionKey);
           }
           return;
         }
 
-        // Running Planner intervention
         if (depth === "steer_active" && plannerRunning && security.allowPlannerExecution) {
           yield* options.plannerDispatch.steerOrInterrupt(
             sessionKey,
@@ -216,7 +219,6 @@ export const makeHeartFlowCoordinator = (options: {
 
         const history = yield* buffer.getRecentMessages(sessionKey, 16);
 
-        // Lane 3: Slow full-agent Planner lane (OrchestratorV2)
         if (depth === "agent_task" && security.allowPlannerExecution) {
           replyBridge.registerActiveTrigger(sessionKey, {
             triggerReceivedAtMs: target.receivedAt,
@@ -226,17 +228,16 @@ export const makeHeartFlowCoordinator = (options: {
             triggerTrustTier: target.trustTier,
           });
 
-          // Send an immediate natural interim bubble if the task will take >5s.
           if (gate.isHeavyTask.noul >= HEAVY_TASK_THRESHOLD) {
-            yield* replyBridge
-              .submitReplyPacket({
-                sessionKey,
-                mode: "interim",
-                stance: "ack_working",
-                facts: [`正在帮${target.senderDisplayName}处理或查证：${target.contentText.slice(0, 80)}`],
-                replyToMessageId: target.platformMsgId,
-              })
-              .pipe(Effect.catch(() => Effect.void));
+            yield* replyBridge.submitReplyPacket({
+              sessionKey,
+              mode: "interim",
+              stance: "ack_working",
+              facts: [
+                `正在帮${target.senderDisplayName}处理或查证：${target.contentText.slice(0, 80)}`,
+              ],
+              replyToMessageId: target.platformMsgId,
+            });
           }
 
           const threadId = yield* options.plannerDispatch.dispatchTask({
@@ -260,9 +261,10 @@ export const makeHeartFlowCoordinator = (options: {
           return;
         }
 
-        // Lane 1 (Fast) & Lane 2 (Mid with orthogonal memory + web prefetch)
-        const needMemory = !security.blockedInjection && gate.needMemory.noul >= NEED_MEMORY_THRESHOLD;
-        const needWebFact = !security.blockedInjection && gate.needWebFact.noul >= NEED_WEB_FACT_THRESHOLD;
+        const needMemory =
+          !security.blockedInjection && gate.needMemory.noul >= NEED_MEMORY_THRESHOLD;
+        const needWebFact =
+          !security.blockedInjection && gate.needWebFact.noul >= NEED_WEB_FACT_THRESHOLD;
 
         const prefetched = yield* prefetch.prefetchForCasualChat({
           sessionKey,
@@ -320,19 +322,20 @@ export const makeHeartFlowCoordinator = (options: {
           },
           (sentText) =>
             Effect.gen(function* () {
+              const spokeAt = yield* Clock.currentTimeMillis;
               yield* buffer.ingestMessage({
                 message: {
                   sessionKey,
                   platform: "onebot",
                   isGroup: sessionMeta?.isGroup ?? true,
-                  platformMessageId: `bot_${Date.now()}`,
+                  platformMessageId: `bot_${spokeAt}`,
                   senderPlatformUserId: options.botPlatformUserId,
                   senderDisplayName: options.personaBundle.active.botNickname,
                   text: sentText,
                   mentionsBot: false,
                   replyToMessageId: null,
                   attachments: [],
-                  receivedAtMs: Date.now(),
+                  receivedAtMs: spokeAt,
                 },
                 personId: `bot:${options.botPlatformUserId}`,
                 trustTier: "owner",
@@ -341,24 +344,9 @@ export const makeHeartFlowCoordinator = (options: {
               });
               yield* buffer.recordBotSpoke(sessionKey);
             }),
-        ).pipe(Effect.catch(() => Effect.void));
+        ).pipe(Effect.ignore);
       },
     );
-
-    const scheduleDebounce = (sessionKey: string, urgent: boolean) => {
-      const existing = timers.get(sessionKey);
-      if (existing) clearTimeout(existing);
-      const delayMs = urgent ? Math.min(600, options.debounceWindowMs) : options.debounceWindowMs;
-      const handle = setTimeout(() => {
-        timers.delete(sessionKey);
-        void Effect.runPromise(
-          processSessionBatch(sessionKey).pipe(
-            Effect.catch((err) => Effect.logError("HeartFlow batch error", { sessionKey, err })),
-          ),
-        );
-      }, delayMs);
-      timers.set(sessionKey, handle);
-    };
 
     return {
       ingestInbound: Effect.fn("HeartFlowCoordinator.ingestInbound")(function* (message) {
@@ -374,7 +362,17 @@ export const makeHeartFlowCoordinator = (options: {
           defaultBaseThreshold: options.defaultBaseThreshold,
         });
         if (!inserted) return;
-        scheduleDebounce(message.sessionKey, message.mentionsBot || !message.isGroup);
+        const delayMs =
+          message.mentionsBot || !message.isGroup
+            ? Math.min(600, options.debounceWindowMs)
+            : options.debounceWindowMs;
+        yield* FiberMap.run(
+          debounceFibers,
+          message.sessionKey,
+          Effect.sleep(Duration.millis(delayMs)).pipe(
+            Effect.andThen(processSessionBatch(message.sessionKey)),
+          ),
+        );
       }),
 
       processSessionBatch,

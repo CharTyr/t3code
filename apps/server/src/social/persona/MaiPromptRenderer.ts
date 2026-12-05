@@ -54,7 +54,6 @@ const FALLBACK_USER_TEMPLATE = `{extra_info_block}{expression_habits_block}你�
 请注意不要输出多余内容(包括不必要的前后缀、冒号、括号、表情包标记或@等)，只输出发言内容就好。
 现在，你说：`;
 
-/** Matches MaiBot's `replyer-prompt-profiles.md` detection rule for fine-tuned Mai Replier checkpoints. */
 export function resolveReplyerPromptProfile(
   modelId: string,
   override: ReplyerPromptProfile,
@@ -80,7 +79,7 @@ export function buildIdentityText(persona: MaiPersonaProfile): string {
 
 export function pickEffectiveReplyStyle(
   persona: MaiPersonaProfile,
-  randomValue = Math.random(),
+  randomValue = 1,
 ): string {
   if (
     persona.multipleReplyStyle.length > 0 &&
@@ -120,7 +119,8 @@ export function renderReplyPrompt(input: RenderReplyPromptInput): RenderedReplyP
       ? input.persona.groupChatPrompt
       : input.persona.privateChatPrompts;
 
-  const rawSystemTemplate = input.promptFiles.get(systemTemplateName) ?? "{identity}\n{chat_attention_block}";
+  const rawSystemTemplate =
+    input.promptFiles.get(systemTemplateName) ?? "{identity}\n{chat_attention_block}";
   const systemPrompt = interpolateTemplate(rawSystemTemplate, {
     identity,
     chat_attention_block: chatAttentionBlock,
@@ -137,7 +137,6 @@ export function renderReplyPrompt(input: RenderReplyPromptInput): RenderedReplyP
       ? `${input.extraInfoBlock.trim()}\n\n`
       : "";
 
-  // Mai Replier fine-tuned checkpoints stay clean of injected expression habit lists.
   const expressionHabitsBlock =
     !isMaiReplier && input.expressionHabitsBlock && input.expressionHabitsBlock.trim().length > 0
       ? `${input.expressionHabitsBlock.trim()}\n\n`

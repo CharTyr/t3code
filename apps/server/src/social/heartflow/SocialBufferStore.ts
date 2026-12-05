@@ -3,10 +3,12 @@ import type {
   SocialMediaAttachment,
   SocialTrustTier,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { FormattedBatchMessage } from "../decision/DecisionAdapter.ts";
+import { parseJsonSafe, stringifyJsonSafe } from "../jsonCodec.ts";
 import { SocialSqlite } from "../memory/SocialSqlite.ts";
 
 export interface BufferedMessageRow {
@@ -71,12 +73,8 @@ export class SocialBufferStore extends Context.Service<
 
 function parseAttachments(raw: unknown): ReadonlyArray<SocialMediaAttachment> {
   if (typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as Array<SocialMediaAttachment>) : [];
-  } catch {
-    return [];
-  }
+  const parsed = parseJsonSafe(raw);
+  return Array.isArray(parsed) ? (parsed as Array<SocialMediaAttachment>) : [];
 }
 
 function mapRow(row: Record<string, unknown>): BufferedMessageRow {
@@ -120,10 +118,10 @@ export const makeSocialBufferStore: Effect.Effect<SocialBufferStoreShape, never,
     const { db } = yield* SocialSqlite;
 
     return {
-      ingestMessage: Effect.fn("SocialBufferStore.ingestMessage")((input) =>
-        Effect.sync(() => {
+      ingestMessage: Effect.fn("SocialBufferStore.ingestMessage")(function* (input) {
+        const now = yield* Clock.currentTimeMillis;
+        return yield* Effect.sync(() => {
           const msg = input.message;
-          const now = Date.now();
           db.prepare(
             `INSERT INTO social_sessions (session_key, platform, is_group, group_name, base_threshold, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)
@@ -152,7 +150,7 @@ export const makeSocialBufferStore: Effect.Effect<SocialBufferStoreShape, never,
               msg.senderDisplayName,
               input.trustTier,
               msg.text,
-              JSON.stringify(msg.attachments),
+              stringifyJsonSafe(msg.attachments),
               msg.replyToMessageId,
               msg.mentionsBot ? 1 : 0,
               input.isBotSelf ? 1 : 0,
@@ -164,8 +162,8 @@ export const makeSocialBufferStore: Effect.Effect<SocialBufferStoreShape, never,
             inserted: Number(res.changes ?? 0) > 0,
             rowId: Number(res.lastInsertRowid ?? 0),
           };
-        }),
-      ),
+        });
+      }),
 
       getRecentMessages: Effect.fn("SocialBufferStore.getRecentMessages")((sessionKey, limit) =>
         Effect.sync(() => {
@@ -238,18 +236,21 @@ export const makeSocialBufferStore: Effect.Effect<SocialBufferStoreShape, never,
         }),
       ),
 
-      bindSessionThread: Effect.fn("SocialBufferStore.bindSessionThread")(
-        (sessionKey, threadId) =>
-          Effect.sync(() => {
-            db.prepare(
-              `UPDATE social_sessions SET thread_id = ?, updated_at = ? WHERE session_key = ?`,
-            ).run(threadId, Date.now(), sessionKey);
-          }),
-      ),
+      bindSessionThread: Effect.fn("SocialBufferStore.bindSessionThread")(function* (
+        sessionKey,
+        threadId,
+      ) {
+        const now = yield* Clock.currentTimeMillis;
+        yield* Effect.sync(() => {
+          db.prepare(
+            `UPDATE social_sessions SET thread_id = ?, updated_at = ? WHERE session_key = ?`,
+          ).run(threadId, now, sessionKey);
+        });
+      }),
 
-      recordBotSpoke: Effect.fn("SocialBufferStore.recordBotSpoke")((sessionKey) =>
-        Effect.sync(() => {
-          const now = Date.now();
+      recordBotSpoke: Effect.fn("SocialBufferStore.recordBotSpoke")(function* (sessionKey) {
+        const now = yield* Clock.currentTimeMillis;
+        yield* Effect.sync(() => {
           const tenMinAgo = now - 10 * 60 * 1000;
           const cntRow = db
             .prepare(
@@ -260,8 +261,8 @@ export const makeSocialBufferStore: Effect.Effect<SocialBufferStoreShape, never,
           db.prepare(
             `UPDATE social_sessions SET last_bot_spoke_at = ?, recent_spoke_count_10m = ?, updated_at = ? WHERE session_key = ?`,
           ).run(now, Number(cntRow?.cnt ?? 0) + 1, now, sessionKey);
-        }),
-      ),
+        });
+      }),
     };
   });
 

@@ -3,6 +3,7 @@ import type {
   SocialTrustTier,
   SubmitReplyPacketInput,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -150,19 +151,20 @@ export const makeSocialReplyBridge = (options: {
           },
           (sentText) =>
             Effect.gen(function* () {
+              const nowMs = yield* Clock.currentTimeMillis;
               yield* buffer.ingestMessage({
                 message: {
                   sessionKey: input.sessionKey,
                   platform: "onebot",
                   isGroup: session?.isGroup ?? true,
-                  platformMessageId: `bot_${Date.now()}`,
+                  platformMessageId: `bot_${nowMs}`,
                   senderPlatformUserId: options.botPlatformUserId,
                   senderDisplayName: options.personaBundle.active.botNickname,
                   text: sentText,
                   mentionsBot: false,
                   replyToMessageId: quoteMessageId,
                   attachments: [],
-                  receivedAtMs: Date.now(),
+                  receivedAtMs: nowMs,
                 },
                 personId: `bot:${options.botPlatformUserId}`,
                 trustTier: "owner",

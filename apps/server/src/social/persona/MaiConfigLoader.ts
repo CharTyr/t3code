@@ -1,6 +1,7 @@
 import type { MaiPersonaProfile } from "@t3tools/contracts";
-import * as NodeFs from "node:fs";
-import * as NodePath from "node:path";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { parse as parseToml } from "smol-toml";
 
 export interface LoadedPersonaBundle {
@@ -9,7 +10,7 @@ export interface LoadedPersonaBundle {
   readonly promptFiles: ReadonlyMap<string, string>;
 }
 
-const DEFAULT_PERSONA: MaiPersonaProfile = {
+export const DEFAULT_MAI_PERSONA: MaiPersonaProfile = {
   name: "default",
   botNickname: "麦麦",
   aliasNames: ["麦子"],
@@ -35,83 +36,122 @@ function asNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && !Number.isNaN(value) ? value : fallback;
 }
 
-function scanPromptDirectory(dir: string, out: Map<string, string>): void {
-  if (!NodeFs.existsSync(dir)) return;
-  for (const entry of NodeFs.readdirSync(dir, { withFileTypes: true })) {
-    const full = NodePath.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      scanPromptDirectory(full, out);
-    } else if (entry.isFile() && entry.name.endsWith(".prompt")) {
-      const key = entry.name.slice(0, -".prompt".length);
-      out.set(key, NodeFs.readFileSync(full, "utf8"));
+const scanPromptDirectory = (
+  dir: string,
+  out: Map<string, string>,
+): Effect.Effect<void, never, FileSystem.FileSystem | Path.Path> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const exists = yield* fs.exists(dir).pipe(Effect.orElseSucceed(() => false));
+    if (!exists) return;
+    const entries = yield* fs.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
+    for (const entry of entries) {
+      const full = path.join(dir, entry);
+      const stat = yield* fs.stat(full).pipe(Effect.orElseSucceed(() => null));
+      if (!stat) continue;
+      if (stat.type === "Directory") {
+        yield* scanPromptDirectory(full, out);
+      } else if (stat.type === "File" && entry.endsWith(".prompt")) {
+        const content = yield* fs.readFileString(full).pipe(Effect.orElseSucceed(() => ""));
+        if (content.length > 0) {
+          out.set(entry.slice(0, -".prompt".length), content);
+        }
+      }
     }
-  }
-}
+  });
 
-/**
- * Loads an original MaiBot `bot_config.toml` and optional `prompts/` pack directory at runtime.
- * Falls back cleanly to a minimal built-in persona when no external pack is mounted.
- */
-export function loadMaiPersonaBundle(packDir?: string): LoadedPersonaBundle {
-  const promptFiles = new Map<string, string>();
-  if (!packDir || !NodeFs.existsSync(packDir)) {
-    return { active: DEFAULT_PERSONA, profiles: [DEFAULT_PERSONA], promptFiles };
-  }
+export const loadMaiPersonaBundle = Effect.fn("MaiConfigLoader.loadMaiPersonaBundle")(
+  function* (packDir?: string) {
+    const promptFiles = new Map<string, string>();
+    if (!packDir) {
+      return {
+        active: DEFAULT_MAI_PERSONA,
+        profiles: [DEFAULT_MAI_PERSONA],
+        promptFiles,
+      } satisfies LoadedPersonaBundle;
+    }
 
-  scanPromptDirectory(NodePath.join(packDir, "prompts"), promptFiles);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dirExists = yield* fs.exists(packDir).pipe(Effect.orElseSucceed(() => false));
+    if (!dirExists) {
+      return {
+        active: DEFAULT_MAI_PERSONA,
+        profiles: [DEFAULT_MAI_PERSONA],
+        promptFiles,
+      } satisfies LoadedPersonaBundle;
+    }
 
-  const botConfigPath = NodePath.join(packDir, "bot_config.toml");
-  if (!NodeFs.existsSync(botConfigPath)) {
-    return { active: DEFAULT_PERSONA, profiles: [DEFAULT_PERSONA], promptFiles };
-  }
+    yield* scanPromptDirectory(path.join(packDir, "prompts"), promptFiles);
 
-  const raw = parseToml(NodeFs.readFileSync(botConfigPath, "utf8")) as Record<string, unknown>;
-  const botSection = (raw.bot as Record<string, unknown> | undefined) ?? {};
-  const personalitySection = (raw.personality as Record<string, unknown> | undefined) ?? {};
-  const chatSection = (raw.chat as Record<string, unknown> | undefined) ?? {};
-  const chatReplyStyle = (chatSection.reply_style as Record<string, unknown> | undefined) ?? {};
+    const botConfigPath = path.join(packDir, "bot_config.toml");
+    const hasConfig = yield* fs.exists(botConfigPath).pipe(Effect.orElseSucceed(() => false));
+    if (!hasConfig) {
+      return {
+        active: DEFAULT_MAI_PERSONA,
+        profiles: [DEFAULT_MAI_PERSONA],
+        promptFiles,
+      } satisfies LoadedPersonaBundle;
+    }
 
-  const botNickname = asString(botSection.nickname, DEFAULT_PERSONA.botNickname);
-  const aliasNames = asStringArray(botSection.alias_names);
+    const rawText = yield* fs.readFileString(botConfigPath).pipe(Effect.orElseSucceed(() => ""));
+    if (rawText.trim().length === 0) {
+      return {
+        active: DEFAULT_MAI_PERSONA,
+        profiles: [DEFAULT_MAI_PERSONA],
+        promptFiles,
+      } satisfies LoadedPersonaBundle;
+    }
 
-  const active: MaiPersonaProfile = {
-    name: asString(personalitySection.selected_profile, "active") || "active",
-    botNickname,
-    aliasNames: aliasNames.length > 0 ? aliasNames : DEFAULT_PERSONA.aliasNames,
-    personality: asString(personalitySection.personality, DEFAULT_PERSONA.personality),
-    behaviorStyle: asString(personalitySection.behavior_style, DEFAULT_PERSONA.behaviorStyle),
-    replyStyle: asString(personalitySection.reply_style, DEFAULT_PERSONA.replyStyle),
-    multipleReplyStyle: asStringArray(personalitySection.multiple_reply_style),
-    multipleProbability: Math.max(
-      0,
-      Math.min(1, asNumber(personalitySection.multiple_probability, 0)),
-    ),
-    groupChatPrompt: asString(chatReplyStyle.group_chat_prompt, ""),
-    privateChatPrompts: asString(chatReplyStyle.private_chat_prompts, ""),
-  };
+    const raw = parseToml(rawText) as Record<string, unknown>;
+    const botSection = (raw.bot as Record<string, unknown> | undefined) ?? {};
+    const personalitySection = (raw.personality as Record<string, unknown> | undefined) ?? {};
+    const chatSection = (raw.chat as Record<string, unknown> | undefined) ?? {};
+    const chatReplyStyle = (chatSection.reply_style as Record<string, unknown> | undefined) ?? {};
 
-  const rawProfiles = Array.isArray(personalitySection.profiles)
-    ? (personalitySection.profiles as Array<Record<string, unknown>>)
-    : [];
+    const botNickname = asString(botSection.nickname, DEFAULT_MAI_PERSONA.botNickname);
+    const aliasNames = asStringArray(botSection.alias_names);
 
-  const profiles: Array<MaiPersonaProfile> = rawProfiles
-    .filter((p) => typeof p?.name === "string" && p.name.trim().length > 0)
-    .map((p) => ({
-      name: asString(p.name),
+    const active: MaiPersonaProfile = {
+      name: asString(personalitySection.selected_profile, "active") || "active",
       botNickname,
-      aliasNames: active.aliasNames,
-      personality: asString(p.personality, active.personality),
-      behaviorStyle: asString(p.behavior_style, active.behaviorStyle),
-      replyStyle: asString(p.reply_style, active.replyStyle),
-      multipleReplyStyle: asStringArray(p.multiple_reply_style),
-      multipleProbability: Math.max(0, Math.min(1, asNumber(p.multiple_probability, 0))),
-      groupChatPrompt: asString(p.group_chat_prompt, active.groupChatPrompt),
-      privateChatPrompts: asString(p.private_chat_prompts, active.privateChatPrompts),
-    }));
+      aliasNames: aliasNames.length > 0 ? aliasNames : DEFAULT_MAI_PERSONA.aliasNames,
+      personality: asString(personalitySection.personality, DEFAULT_MAI_PERSONA.personality),
+      behaviorStyle: asString(personalitySection.behavior_style, DEFAULT_MAI_PERSONA.behaviorStyle),
+      replyStyle: asString(personalitySection.reply_style, DEFAULT_MAI_PERSONA.replyStyle),
+      multipleReplyStyle: asStringArray(personalitySection.multiple_reply_style),
+      multipleProbability: Math.max(
+        0,
+        Math.min(1, asNumber(personalitySection.multiple_probability, 0)),
+      ),
+      groupChatPrompt: asString(chatReplyStyle.group_chat_prompt, ""),
+      privateChatPrompts: asString(chatReplyStyle.private_chat_prompts, ""),
+    };
 
-  if (!profiles.some((p) => p.name === active.name)) {
-    profiles.unshift(active);
-  }
+    const rawProfiles = Array.isArray(personalitySection.profiles)
+      ? (personalitySection.profiles as Array<Record<string, unknown>>)
+      : [];
 
-  return { active, profiles, promptFiles };
-}
+    const profiles: Array<MaiPersonaProfile> = rawProfiles
+      .filter((p) => typeof p?.name === "string" && p.name.trim().length > 0)
+      .map((p) => ({
+        name: asString(p.name),
+        botNickname,
+        aliasNames: active.aliasNames,
+        personality: asString(p.personality, active.personality),
+        behaviorStyle: asString(p.behavior_style, active.behaviorStyle),
+        replyStyle: asString(p.reply_style, active.replyStyle),
+        multipleReplyStyle: asStringArray(p.multiple_reply_style),
+        multipleProbability: Math.max(0, Math.min(1, asNumber(p.multiple_probability, 0))),
+        groupChatPrompt: asString(p.group_chat_prompt, active.groupChatPrompt),
+        privateChatPrompts: asString(p.private_chat_prompts, active.privateChatPrompts),
+      }));
+
+    if (!profiles.some((p) => p.name === active.name)) {
+      profiles.unshift(active);
+    }
+
+    return { active, profiles, promptFiles } satisfies LoadedPersonaBundle;
+  },
+);

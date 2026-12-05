@@ -21,3 +21,4 @@ export * from "./replyer/BubbleSplitter.ts";
 export * from "./replyer/StaleGuard.ts";
 export * from "./replyer/ReplyerClient.ts";
 export * from "./MaiBotRuntime.ts";
+export * from "./MaiBotServerLayer.ts";

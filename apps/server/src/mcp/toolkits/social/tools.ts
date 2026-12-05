@@ -2,6 +2,7 @@ import { OrchestratorMcpFailure, SubmitReplyPacketInput } from "@t3tools/contrac
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { SocialReplyBridge } from "../../../social/heartflow/SocialReplyBridge.ts";
 import { PersonProfileService } from "../../../social/memory/PersonProfileService.ts";
@@ -17,7 +18,11 @@ const SubmitReplyPacketTool = Tool.make("mai_submit_reply_packet", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: [McpInvocationContext.McpInvocationContext, SocialReplyBridge],
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SocialReplyBridge,
+  ],
 })
   .annotate(Tool.Title, "Submit MaiBot reply packet")
   .annotate(Tool.Readonly, false)
@@ -47,7 +52,11 @@ const RecallMemoryTool = Tool.make("mai_recall_memory", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: [McpInvocationContext.McpInvocationContext, SocialMemoryService],
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SocialMemoryService,
+  ],
 })
   .annotate(Tool.Title, "Recall MaiBot episodic memory")
   .annotate(Tool.Readonly, true)
@@ -70,7 +79,11 @@ const GetPersonProfileTool = Tool.make("mai_get_person_profile", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: [McpInvocationContext.McpInvocationContext, PersonProfileService],
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    PersonProfileService,
+  ],
 })
   .annotate(Tool.Title, "Get MaiBot person profile")
   .annotate(Tool.Readonly, true)
@@ -96,7 +109,11 @@ const LookupJargonTool = Tool.make("mai_lookup_jargon", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: [McpInvocationContext.McpInvocationContext, SocialMemoryService],
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SocialMemoryService,
+  ],
 })
   .annotate(Tool.Title, "Lookup MaiBot group jargon")
   .annotate(Tool.Readonly, true)

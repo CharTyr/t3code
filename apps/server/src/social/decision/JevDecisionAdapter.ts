@@ -1,5 +1,8 @@
 import type { SocialGateEvaluation } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import {
   ALLOWED_DEPTHS,
   ALLOWED_LENGTHS,
@@ -20,6 +23,7 @@ export interface JevDecisionAdapterConfig {
   readonly modelId: string;
   readonly baseUrl?: string | undefined;
   readonly timeoutMs: number;
+  readonly httpClient: HttpClient.HttpClient;
 }
 
 const DEFAULT_JEV_BASE = "https://api.typesafe.ai";
@@ -30,54 +34,64 @@ export function createJevDecisionAdapter(config: JevDecisionAdapterConfig): Deci
   const postSystemOne = (
     state: unknown,
     questions: Record<string, unknown>,
-  ): Effect.Effect<{ readonly answers: Record<string, unknown>; readonly latencyMs: number }, DecisionGateError> =>
-    Effect.tryPromise({
-      try: async () => {
-        const started = Date.now();
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-        try {
-          const headers: Record<string, string> = {
-            "content-type": "application/json",
-          };
-          if (config.apiKey.length > 0) {
-            headers.authorization = `Bearer ${config.apiKey}`;
-          }
-          const response = await fetch(endpoint, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              model: config.modelId,
-              state,
-              questions,
+  ): Effect.Effect<
+    { readonly answers: Record<string, unknown>; readonly latencyMs: number },
+    DecisionGateError
+  > =>
+    Effect.gen(function* () {
+      const started = yield* Clock.currentTimeMillis;
+      let req = HttpClientRequest.post(endpoint);
+      if (config.apiKey.length > 0) {
+        req = HttpClientRequest.bearerToken(req, config.apiKey);
+      }
+      const prepared = yield* HttpClientRequest.bodyJson(req, {
+        model: config.modelId,
+        state,
+        questions,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new DecisionGateError({
+              provider: config.kind,
+              message: "Failed to encode Jev request payload",
+              cause,
             }),
-            signal: controller.signal,
-          });
-          if (!response.ok) {
-            const body = await response.text().catch(() => "");
-            throw new Error(`HTTP ${response.status}: ${body.slice(0, 300)}`);
-          }
-          const json = (await response.json()) as { answers?: Record<string, unknown> };
-          return {
-            answers: json.answers ?? {},
-            latencyMs: Date.now() - started,
-          };
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-      catch: (cause) =>
-        new DecisionGateError({
-          provider: config.kind,
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
+        ),
+      );
+      const response = yield* config.httpClient.execute(prepared).pipe(
+        Effect.timeout(Duration.millis(config.timeoutMs)),
+        Effect.mapError(
+          (cause) =>
+            new DecisionGateError({
+              provider: config.kind,
+              message: String(cause),
+              cause,
+            }),
+        ),
+      );
+      const json = (yield* response.json.pipe(
+        Effect.mapError(
+          (cause) =>
+            new DecisionGateError({
+              provider: config.kind,
+              message: `HTTP ${response.status} response decode failed`,
+              cause,
+            }),
+        ),
+      )) as { answers?: Record<string, unknown> };
+      const finished = yield* Clock.currentTimeMillis;
+      return {
+        answers: json.answers ?? {},
+        latencyMs: Math.max(0, finished - started),
+      };
     });
 
   return {
     kind: config.kind,
 
-    evaluateSocialGate: (input: SocialGateStateInput): Effect.Effect<SocialGateEvaluation, DecisionGateError> =>
+    evaluateSocialGate: (
+      input: SocialGateStateInput,
+    ): Effect.Effect<SocialGateEvaluation, DecisionGateError> =>
       Effect.gen(function* () {
         const slots = input.recentMessages.map((m) => m.slot);
         const questions = buildSocialGateQuestions(slots);
@@ -101,7 +115,9 @@ export function createJevDecisionAdapter(config: JevDecisionAdapterConfig): Deci
 
         const targetRaw = answers.targetMessageSlot as { choice?: unknown } | undefined;
         const targetSlot =
-          typeof targetRaw?.choice === "string" ? targetRaw.choice : (slots[slots.length - 1] ?? "none");
+          typeof targetRaw?.choice === "string"
+            ? targetRaw.choice
+            : (slots[slots.length - 1] ?? "none");
 
         const readNoul = (key: string) => {
           const item = answers[key] as { noul?: unknown } | undefined;

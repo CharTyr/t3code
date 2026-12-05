@@ -1,5 +1,8 @@
 import type { SocialGateEvaluation } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import {
   ALLOWED_DEPTHS,
   ALLOWED_LENGTHS,
@@ -19,6 +22,7 @@ export interface GeminiDecisionAdapterConfig {
   readonly modelId: string;
   readonly baseUrl?: string | undefined;
   readonly timeoutMs: number;
+  readonly httpClient: HttpClient.HttpClient;
 }
 
 const DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com";
@@ -31,53 +35,65 @@ export function createGeminiDecisionAdapter(
   const postDecision = (
     inputParts: ReadonlyArray<Record<string, unknown>>,
     questions: Record<string, unknown>,
-  ): Effect.Effect<{ readonly answers: Record<string, unknown>; readonly latencyMs: number }, DecisionGateError> =>
-    Effect.tryPromise({
-      try: async () => {
-        const started = Date.now();
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-        try {
-          const response = await fetch(endpoint, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              model: config.modelId,
-              input: inputParts,
-              questions,
-            }),
-            signal: controller.signal,
-          });
-          if (!response.ok) {
-            const body = await response.text().catch(() => "");
-            throw new Error(`HTTP ${response.status}: ${body.slice(0, 300)}`);
-          }
-          const json = (await response.json()) as { answers?: Record<string, unknown> };
-          return {
-            answers: json.answers ?? {},
-            latencyMs: Date.now() - started,
-          };
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-      catch: (cause) =>
-        new DecisionGateError({
-          provider: "gemini-decision",
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
+  ): Effect.Effect<
+    { readonly answers: Record<string, unknown>; readonly latencyMs: number },
+    DecisionGateError
+  > =>
+    Effect.gen(function* () {
+      const started = yield* Clock.currentTimeMillis;
+      const req = yield* HttpClientRequest.post(endpoint).pipe(
+        HttpClientRequest.bodyJson({
+          model: config.modelId,
+          input: inputParts,
+          questions,
         }),
+        Effect.mapError(
+          (cause) =>
+            new DecisionGateError({
+              provider: "gemini-decision",
+              message: "Failed to encode decision request payload",
+              cause,
+            }),
+        ),
+      );
+      const response = yield* config.httpClient.execute(req).pipe(
+        Effect.timeout(Duration.millis(config.timeoutMs)),
+        Effect.mapError(
+          (cause) =>
+            new DecisionGateError({
+              provider: "gemini-decision",
+              message: String(cause),
+              cause,
+            }),
+        ),
+      );
+      const json = (yield* response.json.pipe(
+        Effect.mapError(
+          (cause) =>
+            new DecisionGateError({
+              provider: "gemini-decision",
+              message: `HTTP ${response.status} response decode failed`,
+              cause,
+            }),
+        ),
+      )) as { answers?: Record<string, unknown> };
+      const finished = yield* Clock.currentTimeMillis;
+      return {
+        answers: json.answers ?? {},
+        latencyMs: Math.max(0, finished - started),
+      };
     });
 
   return {
     kind: "gemini-decision",
 
-    evaluateSocialGate: (input: SocialGateStateInput): Effect.Effect<SocialGateEvaluation, DecisionGateError> =>
+    evaluateSocialGate: (
+      input: SocialGateStateInput,
+    ): Effect.Effect<SocialGateEvaluation, DecisionGateError> =>
       Effect.gen(function* () {
         const inputParts: Array<Record<string, unknown>> = [
           { type: "text", text: serializeSocialGateStateText(input) },
         ];
-        // Attach recent multimodal media blocks directly so Gemini Decision 1 evaluates images/audio in one pass.
         for (const msg of input.recentMessages.slice(-3)) {
           for (const att of msg.attachments) {
             if (att.kind === "image" || att.kind === "emoji") {
@@ -104,7 +120,9 @@ export function createGeminiDecisionAdapter(
 
         const targetRaw = answers.targetMessageSlot as { choice?: unknown } | undefined;
         const targetSlot =
-          typeof targetRaw?.choice === "string" ? targetRaw.choice : (slots[slots.length - 1] ?? "none");
+          typeof targetRaw?.choice === "string"
+            ? targetRaw.choice
+            : (slots[slots.length - 1] ?? "none");
 
         const readNoul = (key: string) => {
           const item = answers[key] as { noul?: unknown } | undefined;

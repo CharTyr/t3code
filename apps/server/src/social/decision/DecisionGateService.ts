@@ -1,6 +1,7 @@
 import type { DecisionGateConfig, SocialGateEvaluation } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import {
   DecisionGateError,
@@ -28,6 +29,7 @@ export class DecisionGateService extends Context.Service<
 export function buildDecisionAdapter(
   config: DecisionGateConfig,
   resolvedApiKey: string,
+  httpClient: HttpClient.HttpClient,
 ): DecisionAdapter {
   if (config.provider === "gemini-decision") {
     return createGeminiDecisionAdapter({
@@ -35,6 +37,7 @@ export function buildDecisionAdapter(
       modelId: config.modelId,
       baseUrl: config.baseUrl,
       timeoutMs: config.timeoutMs,
+      httpClient,
     });
   }
   return createJevDecisionAdapter({
@@ -43,6 +46,7 @@ export function buildDecisionAdapter(
     modelId: config.modelId,
     baseUrl: config.baseUrl,
     timeoutMs: config.timeoutMs,
+    httpClient,
   });
 }
 
@@ -63,3 +67,11 @@ export function makeDecisionGateService(adapter: DecisionAdapter): DecisionGateS
 
 export const layerFromAdapter = (adapter: DecisionAdapter) =>
   Layer.succeed(DecisionGateService, makeDecisionGateService(adapter));
+
+export const layerDecisionGate = (config: DecisionGateConfig, resolvedApiKey: string) =>
+  Layer.effect(
+    DecisionGateService,
+    Effect.map(HttpClient.HttpClient, (httpClient) =>
+      makeDecisionGateService(buildDecisionAdapter(config, resolvedApiKey, httpClient)),
+    ),
+  );

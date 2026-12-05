@@ -1,6 +1,6 @@
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as ServerConfig from "../config.ts";
@@ -14,41 +14,44 @@ import { IdleMemoryDistiller } from "./memory/IdleMemoryDistiller.ts";
 import { PersonProfileService } from "./memory/PersonProfileService.ts";
 import { SocialMemoryService } from "./memory/SocialMemoryService.ts";
 
-/**
- * Zero-overhead stub services provided when `<stateDir>/maibot/config.toml` is absent or disabled,
- * keeping standard T3 Code & T3 Connect servers and tests 100% unaffected.
- */
 export const layerDisabledMaiBotServices = Layer.mergeAll(
   Layer.succeed(SocialReplyBridge, {
     registerActiveTrigger: () => {},
-    submitReplyPacket: () =>
+    submitReplyPacket: Effect.fn("SocialReplyBridge.disabledSubmit")(() =>
       Effect.succeed({
         delivered: false,
         summary: "MaiBot social runtime is not enabled in <stateDir>/maibot/config.toml.",
       }),
+    ),
   }),
   Layer.succeed(SocialMemoryService, {
-    recordEpisode: () => Effect.succeed("disabled"),
-    recallEpisodes: () => Effect.succeed([]),
-    upsertJargon: () => Effect.void,
-    matchJargonsInText: () => Effect.succeed([]),
-    pickEmojiByTags: () => Effect.succeed(null),
+    recordEpisode: Effect.fn("SocialMemoryService.disabledRecord")(() =>
+      Effect.succeed("disabled"),
+    ),
+    recallEpisodes: Effect.fn("SocialMemoryService.disabledRecall")(() => Effect.succeed([])),
+    upsertJargon: Effect.fn("SocialMemoryService.disabledUpsertJargon")(() => Effect.void),
+    matchJargonsInText: Effect.fn("SocialMemoryService.disabledMatchJargon")(() =>
+      Effect.succeed([]),
+    ),
+    pickEmojiByTags: Effect.fn("SocialMemoryService.disabledPickEmoji")(() => Effect.succeed(null)),
   }),
   Layer.succeed(PersonProfileService, {
     resolvePersonId: (platform, userId) => `${platform}:${userId}`,
     resolveTrustTier: () => "untrusted_member",
-    upsertSeenPerson: ({ platform, platformUserId, displayName }) =>
-      Effect.succeed({
-        personId: `${platform}:${platformUserId}`,
-        canonicalName: displayName,
-        trustTier: "untrusted_member",
-        rapportScore: 0,
-        personaSummary: "",
-        traits: {},
-        updatedAt: Date.now(),
-      }),
-    getPerson: () => Effect.succeed(null),
-    adjustRapport: () => Effect.void,
+    upsertSeenPerson: Effect.fn("PersonProfileService.disabledUpsert")(
+      ({ platform, platformUserId, displayName }) =>
+        Effect.succeed({
+          personId: `${platform}:${platformUserId}`,
+          canonicalName: displayName,
+          trustTier: "untrusted_member" as const,
+          rapportScore: 0,
+          personaSummary: "",
+          traits: {},
+          updatedAt: 0,
+        }),
+    ),
+    getPerson: Effect.fn("PersonProfileService.disabledGet")(() => Effect.succeed(null)),
+    adjustRapport: Effect.fn("PersonProfileService.disabledAdjustRapport")(() => Effect.void),
   }),
 );
 
@@ -56,48 +59,52 @@ function makeDefaultPlannerDispatch(): PlannerDispatchAdapter {
   const runningSessions = new Set<string>();
   return {
     isPlannerRunning: (sessionKey) => Effect.sync(() => runningSessions.has(sessionKey)),
-    dispatchTask: (input) =>
-      Effect.gen(function* () {
-        runningSessions.add(input.sessionKey);
-        yield* Effect.logInfo("T3-MaiBot slow-lane task queued for OrchestratorV2", {
-          sessionKey: input.sessionKey,
-          existingThreadId: input.existingThreadId,
-          runtimeMode: input.runtimeMode,
-          allowPeerLink: input.allowPeerLink,
-        });
-        return input.existingThreadId ?? `maibot_${input.sessionKey}`;
-      }),
-    steerOrInterrupt: (sessionKey, note) =>
-      Effect.gen(function* () {
-        runningSessions.delete(sessionKey);
-        yield* Effect.logInfo("T3-MaiBot slow-lane steer/interrupt received", {
-          sessionKey,
-          note: note.slice(0, 120),
-        });
-      }),
+    dispatchTask: Effect.fn("MaiBotPlannerDispatch.dispatchTask")(function* (input) {
+      runningSessions.add(input.sessionKey);
+      yield* Effect.logInfo("T3-MaiBot slow-lane task queued for OrchestratorV2", {
+        sessionKey: input.sessionKey,
+        existingThreadId: input.existingThreadId,
+        runtimeMode: input.runtimeMode,
+        allowPeerLink: input.allowPeerLink,
+      });
+      return input.existingThreadId ?? `maibot_${input.sessionKey}`;
+    }),
+    steerOrInterrupt: Effect.fn("MaiBotPlannerDispatch.steerOrInterrupt")(function* (
+      sessionKey,
+      note,
+    ) {
+      runningSessions.delete(sessionKey);
+      yield* Effect.logInfo("T3-MaiBot slow-lane steer/interrupt received", {
+        sessionKey,
+        note: note.slice(0, 120),
+      });
+    }),
   };
 }
 
-/**
- * Top-level server layer mounted in `apps/server/src/server.ts`.
- * Automatically activates when `<stateDir>/maibot/config.toml` has `enabled = true`.
- */
+const readOptionalEnv = (name: string) =>
+  Config.String(name).pipe(Config.withDefault(""), Effect.orElseSucceed(() => ""));
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverConfig = yield* ServerConfig.ServerConfig;
-    const runtimeConfig = loadMaiBotRuntimeConfigFile(serverConfig.stateDir);
+    const runtimeConfig = yield* loadMaiBotRuntimeConfigFile(serverConfig.stateDir);
     if (!runtimeConfig) {
       return layerDisabledMaiBotServices;
     }
 
+    const geminiKey = yield* readOptionalEnv("GEMINI_API_KEY");
+    const googleKey = yield* readOptionalEnv("GOOGLE_API_KEY");
+    const typesafeKey = yield* readOptionalEnv("TYPESAFE_API_KEY");
+    const openRouterKey = yield* readOptionalEnv("OPENROUTER_API_KEY");
+    const primaryReplyerApiKey = yield* readOptionalEnv("T3_MAIBOT_REPLYER_API_KEY");
+    const fallbackKeyEnv = yield* readOptionalEnv("T3_MAIBOT_FALLBACK_REPLYER_API_KEY");
+
     const decisionApiKey =
       runtimeConfig.decisionGate.provider === "gemini-decision"
-        ? (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "")
-        : (process.env.TYPESAFE_API_KEY ?? process.env.OPENROUTER_API_KEY ?? "");
-
-    const primaryReplyerApiKey = process.env.T3_MAIBOT_REPLYER_API_KEY ?? "";
-    const fallbackReplyerApiKey =
-      process.env.T3_MAIBOT_FALLBACK_REPLYER_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
+        ? geminiKey || googleKey
+        : typesafeKey || openRouterKey;
+    const fallbackReplyerApiKey = fallbackKeyEnv || geminiKey;
 
     const runtimeLayer = makeMaiBotRuntimeLayer({
       stateDir: serverConfig.stateDir,
@@ -108,16 +115,13 @@ export const layer = Layer.unwrap(
       plannerDispatch: makeDefaultPlannerDispatch(),
     });
 
-    const distillerScheduleLayer = Layer.scopedDiscard(
+    const distillerScheduleLayer = Layer.effectDiscard(
       Effect.gen(function* () {
         const distiller = yield* IdleMemoryDistiller;
-        const fiber = yield* Effect.forkDaemon(
-          distiller.runDistillationPass().pipe(
-            Effect.catch(() => Effect.void),
-            Effect.repeat(Schedule.spaced(Duration.minutes(15))),
-          ),
+        yield* distiller.runDistillationPass().pipe(
+          Effect.repeat(Schedule.spaced(Duration.minutes(15))),
+          Effect.forkScoped,
         );
-        yield* Effect.addFinalizer(() => Fiber.interrupt(fiber));
       }),
     ).pipe(Layer.provide(runtimeLayer));
 

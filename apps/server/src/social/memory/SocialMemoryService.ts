@@ -1,7 +1,9 @@
+import * as Clock from "effect/Clock";
+import * as Random from "effect/Random";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as NodeCrypto from "node:crypto";
+import { parseJsonSafe, stringifyJsonSafe } from "../jsonCodec.ts";
 import { SocialSqlite } from "./SocialSqlite.ts";
 
 export interface SocialEpisodeHit {
@@ -86,30 +88,35 @@ function sanitizeFtsQuery(raw: string): string {
 
 export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, never, SocialSqlite> =
   Effect.gen(function* () {
-    const { db } = yield* SocialSqlite;
+    const { db, hasFts5 } = yield* SocialSqlite;
 
     return {
-      recordEpisode: Effect.fn("SocialMemoryService.recordEpisode")((input) =>
-        Effect.sync(() => {
-          const episodeId = `ep_${NodeCrypto.randomUUID()}`;
-          const occurredAt = input.occurredAt ?? Date.now();
+      recordEpisode: Effect.fn("SocialMemoryService.recordEpisode")(function* (input) {
+        const now = yield* Clock.currentTimeMillis;
+        const randA = yield* Random.nextInt;
+        const randB = yield* Random.nextInt;
+        return yield* Effect.sync(() => {
+          const episodeId = `ep_${now.toString(36)}_${Math.abs(randA).toString(36)}_${Math.abs(randB).toString(36)}`;
+          const occurredAt = input.occurredAt ?? now;
           db.prepare(
             `INSERT INTO social_episodes (episode_id, session_key, involved_person_ids_json, summary_text, embedding_json, occurred_at)
              VALUES (?, ?, ?, ?, ?, ?)`,
           ).run(
             episodeId,
             input.sessionKey,
-            JSON.stringify(input.involvedPersonIds),
+            stringifyJsonSafe(input.involvedPersonIds),
             input.summaryText,
-            input.embedding ? JSON.stringify(input.embedding) : null,
+            input.embedding ? stringifyJsonSafe(input.embedding) : null,
             occurredAt,
           );
-          db.prepare(
-            `INSERT INTO social_episodes_fts (episode_id, summary_text) VALUES (?, ?)`,
-          ).run(episodeId, input.summaryText);
+          if (hasFts5) {
+            db.prepare(
+              `INSERT INTO social_episodes_fts (episode_id, summary_text) VALUES (?, ?)`,
+            ).run(episodeId, input.summaryText);
+          }
           return episodeId;
-        }),
-      ),
+        });
+      }),
 
       recallEpisodes: Effect.fn("SocialMemoryService.recallEpisodes")((input) =>
         Effect.sync(() => {
@@ -117,35 +124,41 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
           const hits = new Map<string, SocialEpisodeHit>();
           const cleanQuery = sanitizeFtsQuery(input.query);
 
-          // Path 1: SQLite FTS5 trigram match (fast CJK substring retrieval)
           if (cleanQuery.length >= 2) {
-            try {
-              const ftsRows = db
-                .prepare(
-                  `SELECT e.episode_id, e.session_key, e.summary_text, e.occurred_at, bm25(social_episodes_fts) AS rank
-                   FROM social_episodes_fts f
-                   JOIN social_episodes e ON e.episode_id = f.episode_id
-                   WHERE social_episodes_fts MATCH ?
-                   ORDER BY rank ASC
-                   LIMIT ?`,
-                )
-                .all(`"${cleanQuery}"`, limit * 2) as Array<Record<string, unknown>>;
+            let usedFts = false;
+            if (hasFts5) {
+              try {
+                const ftsRows = db
+                  .prepare(
+                    `SELECT e.episode_id, e.session_key, e.summary_text, e.occurred_at, bm25(social_episodes_fts) AS rank
+                     FROM social_episodes_fts f
+                     JOIN social_episodes e ON e.episode_id = f.episode_id
+                     WHERE social_episodes_fts MATCH ?
+                     ORDER BY rank ASC
+                     LIMIT ?`,
+                  )
+                  .all(`"${cleanQuery}"`, limit * 2) as Array<Record<string, unknown>>;
 
-              for (const row of ftsRows) {
-                const sessionKey = String(row.session_key);
-                if (input.sessionKey && sessionKey !== input.sessionKey) continue;
-                const episodeId = String(row.episode_id);
-                const rank = Number(row.rank ?? 0);
-                hits.set(episodeId, {
-                  episodeId,
-                  sessionKey,
-                  summaryText: String(row.summary_text),
-                  occurredAt: Number(row.occurred_at),
-                  score: 1 / (1 + Math.abs(rank)),
-                });
+                for (const row of ftsRows) {
+                  const sessionKey = String(row.session_key);
+                  if (input.sessionKey && sessionKey !== input.sessionKey) continue;
+                  const episodeId = String(row.episode_id);
+                  const rank = Number(row.rank ?? 0);
+                  hits.set(episodeId, {
+                    episodeId,
+                    sessionKey,
+                    summaryText: String(row.summary_text),
+                    occurredAt: Number(row.occurred_at),
+                    score: 1 / (1 + Math.abs(rank)),
+                  });
+                }
+                usedFts = hits.size > 0;
+              } catch {
+                usedFts = false;
               }
-            } catch {
-              // Fall back to LIKE substring match for very short CJK queries (<3 chars)
+            }
+
+            if (!usedFts) {
               const likeRows = db
                 .prepare(
                   `SELECT episode_id, session_key, summary_text, occurred_at
@@ -154,7 +167,7 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
                    ORDER BY occurred_at DESC
                    LIMIT ?`,
                 )
-                .all(`%${cleanQuery}%`, limit) as Array<Record<string, unknown>>;
+                .all(`%${cleanQuery}%`, limit * 2) as Array<Record<string, unknown>>;
               for (const row of likeRows) {
                 const sessionKey = String(row.session_key);
                 if (input.sessionKey && sessionKey !== input.sessionKey) continue;
@@ -164,13 +177,12 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
                   sessionKey,
                   summaryText: String(row.summary_text),
                   occurredAt: Number(row.occurred_at),
-                  score: 0.6,
+                  score: 0.65,
                 });
               }
             }
           }
 
-          // Path 2: Optional dense vector similarity re-ranking over recent episodes
           if (input.queryEmbedding && input.queryEmbedding.length > 0) {
             const vecRows = db
               .prepare(
@@ -184,22 +196,20 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
             for (const row of vecRows) {
               const sessionKey = String(row.session_key);
               if (input.sessionKey && sessionKey !== input.sessionKey) continue;
-              try {
-                const emb = JSON.parse(String(row.embedding_json)) as ReadonlyArray<number>;
-                const sim = cosineSimilarity(input.queryEmbedding, emb);
-                if (sim < 0.35) continue;
-                const episodeId = String(row.episode_id);
-                const prev = hits.get(episodeId);
-                hits.set(episodeId, {
-                  episodeId,
-                  sessionKey,
-                  summaryText: String(row.summary_text),
-                  occurredAt: Number(row.occurred_at),
-                  score: Math.max(prev?.score ?? 0, sim),
-                });
-              } catch {
-                // Skip malformed vector rows
-              }
+              const parsed = parseJsonSafe(String(row.embedding_json));
+              if (!Array.isArray(parsed)) continue;
+              const emb = parsed.filter((n): n is number => typeof n === "number");
+              const sim = cosineSimilarity(input.queryEmbedding, emb);
+              if (sim < 0.35) continue;
+              const episodeId = String(row.episode_id);
+              const prev = hits.get(episodeId);
+              hits.set(episodeId, {
+                episodeId,
+                sessionKey,
+                summaryText: String(row.summary_text),
+                occurredAt: Number(row.occurred_at),
+                score: Math.max(prev?.score ?? 0, sim),
+              });
             }
           }
 
@@ -207,8 +217,9 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
         }),
       ),
 
-      upsertJargon: Effect.fn("SocialMemoryService.upsertJargon")((input) =>
-        Effect.sync(() => {
+      upsertJargon: Effect.fn("SocialMemoryService.upsertJargon")(function* (input) {
+        const now = yield* Clock.currentTimeMillis;
+        yield* Effect.sync(() => {
           const jargonId = `${input.scopeSessionKey}::${input.term.trim()}`;
           db.prepare(
             `INSERT INTO social_jargons (jargon_id, scope_session_key, term, meaning, usage_example, confidence, updated_at)
@@ -225,10 +236,10 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
             input.meaning.trim(),
             input.usageExample?.trim() ?? "",
             input.confidence ?? 0.7,
-            Date.now(),
+            now,
           );
-        }),
-      ),
+        });
+      }),
 
       matchJargonsInText: Effect.fn("SocialMemoryService.matchJargonsInText")(
         (sessionKey, text) =>
@@ -255,8 +266,9 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
           }),
       ),
 
-      pickEmojiByTags: Effect.fn("SocialMemoryService.pickEmojiByTags")((tags) =>
-        Effect.sync(() => {
+      pickEmojiByTags: Effect.fn("SocialMemoryService.pickEmojiByTags")(function* (tags) {
+        const now = yield* Clock.currentTimeMillis;
+        return yield* Effect.sync(() => {
           const rows = db
             .prepare(
               `SELECT emoji_id, local_path, emotion_tags_json, description, last_used_at
@@ -270,12 +282,10 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
           let best: SocialEmojiAsset | null = null;
           let bestScore = -1;
           for (const row of rows) {
-            let parsedTags: Array<string> = [];
-            try {
-              parsedTags = JSON.parse(String(row.emotion_tags_json)) as Array<string>;
-            } catch {
-              parsedTags = [];
-            }
+            const parsed = parseJsonSafe(String(row.emotion_tags_json));
+            const parsedTags = Array.isArray(parsed)
+              ? parsed.filter((t): t is string => typeof t === "string")
+              : [];
             const overlap = parsedTags.filter((t) => lowerTags.has(t.toLowerCase())).length;
             if (overlap > bestScore) {
               bestScore = overlap;
@@ -289,13 +299,13 @@ export const makeSocialMemoryService: Effect.Effect<SocialMemoryServiceShape, ne
           }
           if (best) {
             db.prepare(`UPDATE social_emojis SET last_used_at = ? WHERE emoji_id = ?`).run(
-              Date.now(),
+              now,
               best.emojiId,
             );
           }
           return best;
-        }),
-      ),
+        });
+      }),
     };
   });
 

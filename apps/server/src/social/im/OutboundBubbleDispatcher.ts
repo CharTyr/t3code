@@ -1,13 +1,13 @@
 import type { ReplyBubblePlan } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import type { ImOutboundTransport } from "./OneBotNapCatDriver.ts";
+import type { ImOutboundTransport, ImTransportError } from "./OneBotNapCatDriver.ts";
 
 export function dispatchBubblePlan(
   transport: ImOutboundTransport,
   plan: ReplyBubblePlan,
   onDispatched?: (sentText: string) => Effect.Effect<void>,
-): Effect.Effect<void, Error> {
+): Effect.Effect<void, ImTransportError> {
   return Effect.gen(function* () {
     const sentTexts: Array<string> = [];
     for (const bubble of plan.bubbles) {

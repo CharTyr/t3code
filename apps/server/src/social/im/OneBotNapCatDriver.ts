@@ -3,14 +3,30 @@ import type {
   SocialInboundMessage,
   SocialMediaAttachment,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as NodeFs from "node:fs";
+import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
+import { parseJsonSafe, stringifyJsonSafe } from "../jsonCodec.ts";
+
+export class ImTransportError extends Schema.TaggedError<ImTransportError>()(
+  "ImTransportError",
+  {
+    sessionKey: Schema.String,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `[ImTransport:${this.sessionKey}] ${this.message}`;
+  }
+}
 
 export interface ImOutboundTransport {
   readonly sendBubble: (
     sessionKey: string,
     bubble: OutboundBubbleItem,
-  ) => Effect.Effect<void, Error>;
+  ) => Effect.Effect<void, ImTransportError>;
 }
 
 export interface OneBotNapCatConfig {
@@ -53,6 +69,7 @@ export function parseOneBotSessionKey(sessionKey: string): {
 export function normalizeOneBotEvent(
   event: OneBotMessageEvent,
   botSelfId: string,
+  fallbackNowMs = 0,
 ): SocialInboundMessage | null {
   if (event.post_type !== "message") return null;
   if (event.message_type !== "group" && event.message_type !== "private") return null;
@@ -102,7 +119,7 @@ export function normalizeOneBotEvent(
     sessionKey,
     platform: "onebot",
     isGroup,
-    platformMessageId: String(event.message_id ?? Date.now()),
+    platformMessageId: String(event.message_id ?? fallbackNowMs),
     senderPlatformUserId: userId,
     senderDisplayName: displayName,
     text: textParts.join("").trim(),
@@ -110,19 +127,26 @@ export function normalizeOneBotEvent(
     replyToMessageId,
     attachments,
     receivedAtMs:
-      typeof event.time === "number" && event.time > 0 ? event.time * 1000 : Date.now(),
+      typeof event.time === "number" && event.time > 0 ? event.time * 1000 : fallbackNowMs,
   };
 }
 
 export class OneBotNapCatDriver implements ImOutboundTransport {
+  private readonly config: OneBotNapCatConfig;
+  private readonly onMessage: (message: SocialInboundMessage) => void;
+  private readonly fs: FileSystem.FileSystem;
   private socket: WebSocket | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
 
   constructor(
-    private readonly config: OneBotNapCatConfig,
-    private readonly onMessage: (message: SocialInboundMessage) => void,
-  ) {}
+    config: OneBotNapCatConfig,
+    onMessage: (message: SocialInboundMessage) => void,
+    fs: FileSystem.FileSystem,
+  ) {
+    this.config = config;
+    this.onMessage = onMessage;
+    this.fs = fs;
+  }
 
   start(): void {
     this.closed = false;
@@ -131,10 +155,6 @@ export class OneBotNapCatDriver implements ImOutboundTransport {
 
   stop(): void {
     this.closed = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
     this.socket?.close();
     this.socket = null;
   }
@@ -150,21 +170,16 @@ export class OneBotNapCatDriver implements ImOutboundTransport {
     this.socket = ws;
 
     ws.addEventListener("message", (ev) => {
-      try {
-        const raw = typeof ev.data === "string" ? ev.data : String(ev.data);
-        const parsed = JSON.parse(raw) as OneBotMessageEvent;
-        const normalized = normalizeOneBotEvent(parsed, this.config.botSelfId);
-        if (normalized) {
-          this.onMessage(normalized);
-        }
-      } catch {
-        // Ignore non-JSON frames or heartbeats
+      const raw = typeof ev.data === "string" ? ev.data : String(ev.data);
+      const parsed = parseJsonSafe(raw);
+      if (typeof parsed !== "object" || parsed === null) return;
+      const normalized = normalizeOneBotEvent(
+        parsed as OneBotMessageEvent,
+        this.config.botSelfId,
+      );
+      if (normalized) {
+        this.onMessage(normalized);
       }
-    });
-
-    ws.addEventListener("close", () => {
-      if (this.closed) return;
-      this.reconnectTimer = setTimeout(() => this.connect(), 3000);
     });
 
     ws.addEventListener("error", () => {
@@ -172,44 +187,63 @@ export class OneBotNapCatDriver implements ImOutboundTransport {
     });
   }
 
-  sendBubble(sessionKey: string, bubble: OutboundBubbleItem): Effect.Effect<void, Error> {
-    return Effect.try({
-      try: () => {
-        const target = parseOneBotSessionKey(sessionKey);
-        if (!target) {
-          throw new Error(`Unsupported OneBot sessionKey: ${sessionKey}`);
-        }
-        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-          throw new Error("OneBot WebSocket is not connected");
-        }
+  sendBubble(sessionKey: string, bubble: OutboundBubbleItem): Effect.Effect<void, ImTransportError> {
+    const self = this;
+    return Effect.gen(function* () {
+      const target = parseOneBotSessionKey(sessionKey);
+      if (!target) {
+        return yield* new ImTransportError({
+          sessionKey,
+          message: `Unsupported OneBot sessionKey: ${sessionKey}`,
+        });
+      }
+      if (!self.socket || self.socket.readyState !== WebSocket.OPEN) {
+        return yield* new ImTransportError({
+          sessionKey,
+          message: "OneBot WebSocket is not connected",
+        });
+      }
 
-        const segments: Array<OneBotSegment> = [];
-        if (bubble.kind === "text") {
-          if (bubble.quoteMessageId) {
-            segments.push({ type: "reply", data: { id: bubble.quoteMessageId } });
-          }
-          segments.push({ type: "text", data: { text: bubble.text } });
-        } else {
-          const base64 = NodeFs.existsSync(bubble.localPath)
-            ? `base64://${NodeFs.readFileSync(bubble.localPath).toString("base64")}`
-            : `file://${bubble.localPath}`;
-          segments.push({ type: "image", data: { file: base64 } });
+      const segments: Array<OneBotSegment> = [];
+      if (bubble.kind === "text") {
+        if (bubble.quoteMessageId) {
+          segments.push({ type: "reply", data: { id: bubble.quoteMessageId } });
         }
+        segments.push({ type: "text", data: { text: bubble.text } });
+      } else {
+        const bytes = yield* self.fs
+          .readFile(bubble.localPath)
+          .pipe(Effect.orElseSucceed(() => null));
+        const fileUri = bytes
+          ? `base64://${Buffer.from(bytes).toString("base64")}`
+          : `file://${bubble.localPath}`;
+        segments.push({ type: "image", data: { file: fileUri } });
+      }
 
-        const action = target.isGroup ? "send_group_msg" : "send_private_msg";
-        const params = target.isGroup
-          ? { group_id: Number(target.targetId) || target.targetId, message: segments }
-          : { user_id: Number(target.targetId) || target.targetId, message: segments };
+      const action = target.isGroup ? "send_group_msg" : "send_private_msg";
+      const params = target.isGroup
+        ? { group_id: Number(target.targetId) || target.targetId, message: segments }
+        : { user_id: Number(target.targetId) || target.targetId, message: segments };
+      const echoTs = yield* Clock.currentTimeMillis;
 
-        this.socket.send(
-          JSON.stringify({
-            action,
-            params,
-            echo: `t3_maibot_${Date.now()}`,
+      const payload = stringifyJsonSafe({
+        action,
+        params,
+        echo: `t3_maibot_${echoTs}`,
+      });
+
+      const activeSocket = self.socket;
+      yield* Effect.try({
+        try: () => {
+          activeSocket.send(payload);
+        },
+        catch: (cause) =>
+          new ImTransportError({
+            sessionKey,
+            message: String(cause),
+            cause,
           }),
-        );
-      },
-      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+      });
     });
   }
 }

@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -23,10 +24,6 @@ export class IdleMemoryDistiller extends Context.Service<
   IdleMemoryDistillerShape
 >()("t3/social/memory/IdleMemoryDistiller") {}
 
-/**
- * Periodically distills quiet chat windows into compact episodic memories and rapport updates,
- * then prunes old raw chatter from `social_message_buffer` so storage stays bounded.
- */
 export const makeIdleMemoryDistiller: Effect.Effect<
   IdleMemoryDistillerShape,
   never,
@@ -38,7 +35,7 @@ export const makeIdleMemoryDistiller: Effect.Effect<
 
   return {
     runDistillationPass: Effect.fn("IdleMemoryDistiller.runDistillationPass")(function* (options) {
-      const now = Date.now();
+      const now = yield* Clock.currentTimeMillis;
       const idleThresholdMs = options?.idleThresholdMs ?? 15 * 60 * 1000;
       const retainBufferDays = options?.retainBufferDays ?? 7;
       const idleCutoff = now - idleThresholdMs;

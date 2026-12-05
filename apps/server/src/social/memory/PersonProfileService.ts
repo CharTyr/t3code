@@ -1,7 +1,9 @@
 import type { SocialPlatformKind, SocialTrustTier } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { parseJsonSafe } from "../jsonCodec.ts";
 import { SocialSqlite } from "./SocialSqlite.ts";
 
 export interface SocialPersonRecord {
@@ -42,17 +44,13 @@ export interface PersonTrustConfig {
 
 function parseTraits(raw: unknown): Record<string, string> {
   if (typeof raw !== "string") return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== "object" || parsed === null) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === "string") out[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
+  const parsed = parseJsonSafe(raw);
+  if (typeof parsed !== "object" || parsed === null) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
   }
+  return out;
 }
 
 export const makePersonProfileService = (
@@ -102,7 +100,7 @@ export const makePersonProfileService = (
       upsertSeenPerson: Effect.fn("PersonProfileService.upsertSeenPerson")(function* (input) {
         const personId = resolvePersonId(input.platform, input.platformUserId);
         const trustTier = resolveTrustTier(input.platformUserId);
-        const now = Date.now();
+        const now = yield* Clock.currentTimeMillis;
         return yield* Effect.sync(() => {
           db.prepare(
             `INSERT INTO social_persons (person_id, canonical_name, trust_tier, rapport_score, persona_summary, traits_json, updated_at)
@@ -130,24 +128,28 @@ export const makePersonProfileService = (
         Effect.sync(() => readRow(personId)),
       ),
 
-      adjustRapport: Effect.fn("PersonProfileService.adjustRapport")(
-        (personId, delta, summaryAppend) =>
-          Effect.sync(() => {
-            const existing = readRow(personId);
-            if (!existing) return;
-            const nextScore = Math.max(-1, Math.min(1, existing.rapportScore + delta));
-            const nextSummary =
-              summaryAppend && summaryAppend.trim().length > 0
-                ? [existing.personaSummary, summaryAppend.trim()]
-                    .filter((s) => s.length > 0)
-                    .join("；")
-                    .slice(-600)
-                : existing.personaSummary;
-            db.prepare(
-              `UPDATE social_persons SET rapport_score = ?, persona_summary = ?, updated_at = ? WHERE person_id = ?`,
-            ).run(nextScore, nextSummary, Date.now(), personId);
-          }),
-      ),
+      adjustRapport: Effect.fn("PersonProfileService.adjustRapport")(function* (
+        personId,
+        delta,
+        summaryAppend,
+      ) {
+        const now = yield* Clock.currentTimeMillis;
+        yield* Effect.sync(() => {
+          const existing = readRow(personId);
+          if (!existing) return;
+          const nextScore = Math.max(-1, Math.min(1, existing.rapportScore + delta));
+          const nextSummary =
+            summaryAppend && summaryAppend.trim().length > 0
+              ? [existing.personaSummary, summaryAppend.trim()]
+                  .filter((s) => s.length > 0)
+                  .join("；")
+                  .slice(-600)
+              : existing.personaSummary;
+          db.prepare(
+            `UPDATE social_persons SET rapport_score = ?, persona_summary = ?, updated_at = ? WHERE person_id = ?`,
+          ).run(nextScore, nextSummary, now, personId);
+        });
+      }),
     };
   });
 

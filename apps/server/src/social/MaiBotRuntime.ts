@@ -1,4 +1,4 @@
-import type { MaiBotRuntimeConfig } from "@t3tools/contracts";
+import type { MaiBotRuntimeConfig, SocialInboundMessage } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as NodeFs from "node:fs";
@@ -57,7 +57,9 @@ export function makeMaiBotRuntimeLayer(options: MaiBotBootstrapOptions) {
     options.decisionApiKey,
   );
 
-  let coordinatorRef: { readonly ingestInbound: (msg: Parameters<OneBotNapCatDriver["start"]>[0] extends never ? never : any) => Effect.Effect<void> } | null = null;
+  let coordinatorRef: {
+    readonly ingestInbound: (message: SocialInboundMessage) => Effect.Effect<void>;
+  } | null = null;
 
   const napCatDriver = new OneBotNapCatDriver(
     {

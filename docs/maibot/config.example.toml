@@ -1,0 +1,55 @@
+# T3-MaiBot 运行时配置样例
+# 复制到你的 T3 Code 状态目录：~/.t3/userdata/maibot/config.toml（开发测试请使用独立 --state-dir）
+
+enabled = true
+
+# 机器人自身 QQ 号（用于识别 @ 提及与过滤自身回显）
+botPlatformUserId = "123456789"
+
+# 权限分级：只有 owner 可以唤醒完整 Coding Agent 与跨环境 PeerLink
+ownerPlatformUserIds = ["987654321"]
+trustedPlatformUserIds = []
+
+# OneBot v11 (NapCatQQ) 正向 WebSocket 地址
+oneBotWsUrl = "ws://127.0.0.1:3001"
+oneBotAccessToken = ""
+
+# 外部挂载原版 MaiBot 人设与提示词目录（内含 bot_config.toml 与 prompts/ 目录）
+# personaPackDir = "/path/to/your/maibot-pack"
+
+# 群聊防抖收齐窗口（毫秒）与默认高冷度门槛（0.10 ~ 0.95）
+debounceWindowMs = 2500
+defaultBaseThreshold = 0.55
+
+# 可选：二档中道轻量搜网端点（兼容 Tavily / 自建 JSON 搜索接口）
+# webSearchEndpoint = "https://api.tavily.com/search"
+# webSearchApiKey = ""
+
+# 1. 直觉门卫（System-1 判别式决策模型）
+# provider 可选: "gemini-decision" | "typesafe-jev" | "local-compatible"
+[decisionGate]
+provider = "gemini-decision"
+modelId = "gemini-decision-1"
+timeoutMs = 3000
+
+# 2. 主台前嘴替（支持麦麦特调模型 vLLM 端点；modelId 含 mai_replier 自动启用特调复古模板）
+[primaryReplyer]
+baseUrl = "http://127.0.0.1:8200/v1"
+modelId = "mai_replier_9b_v3"
+promptProfile = "auto"
+temperature = 0.7
+topP = 0.95
+repetitionPenalty = 1.15
+maxTokens = 256
+timeoutMs = 10000
+
+# 3. 可选兜底嘴替（本地显卡主机休眠超时时自动无缝切回云端通用模型 + 原版标准模板）
+[fallbackReplyer]
+baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai"
+modelId = "gemini-2.5-flash"
+promptProfile = "standard"
+temperature = 0.7
+topP = 0.95
+repetitionPenalty = 1.0
+maxTokens = 256
+timeoutMs = 12000
